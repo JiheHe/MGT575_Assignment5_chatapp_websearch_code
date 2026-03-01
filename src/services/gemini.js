@@ -1,9 +1,10 @@
 import { GoogleGenerativeAI } from '@google/generative-ai';
 import { CSV_TOOL_DECLARATIONS } from './csvTools';
+import { YOUTUBE_TOOL_DECLARATIONS } from './youtubeTools';
 
 const genAI = new GoogleGenerativeAI(process.env.REACT_APP_GEMINI_API_KEY || '');
 
-const MODEL = 'gemini-2.0-flash';
+const MODEL = 'gemini-2.5-flash';
 
 const SEARCH_TOOL = { googleSearch: {} };
 const CODE_EXEC_TOOL = { codeExecution: {} };
@@ -33,8 +34,16 @@ async function loadSystemPrompt() {
 // useCodeExecution: pass true to use codeExecution tool (CSV/analysis),
 //                   false (default) to use googleSearch tool.
 // Note: Gemini does not support both tools simultaneously.
-export const streamChat = async function* (history, newMessage, imageParts = [], useCodeExecution = false) {
-  const systemInstruction = await loadSystemPrompt();
+// firstName, lastName: optional; when set, AI knows who they're talking to and greets by name on first message.
+export const streamChat = async function* (history, newMessage, imageParts = [], useCodeExecution = false, firstName = null, lastName = null) {
+  let systemInstruction = await loadSystemPrompt();
+  if (firstName || lastName) {
+    const fullName = [firstName, lastName].filter(Boolean).join(' ').trim() || 'the user';
+    systemInstruction += `\n\nYou are talking to ${fullName}.`;
+    if (firstName && history.length === 0) {
+      systemInstruction += ` In your very first response in this conversation, greet them by their first name (e.g. Hi ${firstName}!).`;
+    }
+  }
   const tools = useCodeExecution ? [CODE_EXEC_TOOL] : [SEARCH_TOOL];
   const model = genAI.getGenerativeModel({
     model: MODEL,
@@ -128,8 +137,16 @@ export const streamChat = async function* (history, newMessage, imageParts = [],
 // executeFn(toolName, args) → plain JS object with the result
 // Returns the final text response from the model.
 
-export const chatWithCsvTools = async (history, newMessage, csvHeaders, executeFn) => {
-  const systemInstruction = await loadSystemPrompt();
+// firstName, lastName: optional; when set, AI knows who they're talking to and greets by name on first message.
+export const chatWithCsvTools = async (history, newMessage, csvHeaders, executeFn, firstName = null, lastName = null) => {
+  let systemInstruction = await loadSystemPrompt();
+  if (firstName || lastName) {
+    const fullName = [firstName, lastName].filter(Boolean).join(' ').trim() || 'the user';
+    systemInstruction += `\n\nYou are talking to ${fullName}.`;
+    if (firstName && history.length === 0) {
+      systemInstruction += ` In your very first response in this conversation, greet them by their first name (e.g. Hi ${firstName}!).`;
+    }
+  }
   const model = genAI.getGenerativeModel({
     model: MODEL,
     tools: [{ functionDeclarations: CSV_TOOL_DECLARATIONS }],
@@ -188,6 +205,102 @@ export const chatWithCsvTools = async (history, newMessage, csvHeaders, executeF
         { functionResponse: { name, response: { result: toolResult } } },
       ])
     ).response;
+  }
+
+  return { text: response.text(), charts, toolCalls };
+};
+
+// ── Function-calling chat for YouTube/JSON tools ──────────────────────────────
+// executeFn(toolName, args) → Promise<plain JS object>
+// imageParts: optional [{ mimeType, data }] for user-attached images (e.g. anchor for generateImage)
+export const chatWithYouTubeTools = async (history, newMessage, jsonContextSummary, executeFn, firstName = null, lastName = null, imageParts = []) => {
+  let systemInstruction = await loadSystemPrompt();
+  if (firstName || lastName) {
+    const fullName = [firstName, lastName].filter(Boolean).join(' ').trim() || 'the user';
+    systemInstruction += `\n\nYou are talking to ${fullName}.`;
+    if (firstName && history.length === 0) {
+      systemInstruction += ` In your very first response in this conversation, greet them by their first name (e.g. Hi ${firstName}!).`;
+    }
+  }
+  const model = genAI.getGenerativeModel({
+    model: MODEL,
+    tools: [{ functionDeclarations: YOUTUBE_TOOL_DECLARATIONS }],
+  });
+
+  const baseHistory = history.map((m) => ({
+    role: m.role === 'user' ? 'user' : 'model',
+    parts: [{ text: m.content || '' }],
+  }));
+
+  const chatHistory = systemInstruction
+    ? [
+        {
+          role: 'user',
+          parts: [{ text: `Follow these instructions in every response:\n\n${systemInstruction}` }],
+        },
+        { role: 'model', parts: [{ text: "Got it! I'll follow those instructions." }] },
+        ...baseHistory,
+      ]
+    : baseHistory;
+
+  const chat = model.startChat({ history: chatHistory });
+
+  const msgWithContext = jsonContextSummary ? `[Loaded JSON context: ${jsonContextSummary}]\n\n${newMessage}` : newMessage;
+
+  // First message: text + any user-attached images (so model can use them e.g. as anchor for generateImage)
+  const firstMessageParts = [
+    { text: msgWithContext },
+    ...(imageParts || []).map((img) => ({
+      inlineData: { mimeType: img.mimeType || 'image/png', data: img.data },
+    })),
+  ].filter((p) => p.text !== undefined || p.inlineData !== undefined);
+
+  let response;
+  try {
+    console.time('YouTube tools: first model response');
+    response = (await chat.sendMessage(firstMessageParts.length === 1 ? firstMessageParts[0].text : firstMessageParts)).response;
+    console.timeEnd('YouTube tools: first model response');
+  } catch (e) {
+    console.timeEnd('YouTube tools: first model response');
+    throw e;
+  }
+
+  const charts = [];
+  const toolCalls = [];
+
+  for (let round = 0; round < 6; round++) {
+    const parts = response.candidates?.[0]?.content?.parts || [];
+    const funcCall = parts.find((p) => p.functionCall);
+    if (!funcCall) break;
+
+    const { name, args } = funcCall.functionCall;
+    console.time(`YouTube tools: tool execution (${name})`);
+    const toolResult = await executeFn(name, args);
+    console.timeEnd(`YouTube tools: tool execution (${name})`);
+
+    toolCalls.push({ name, args, result: toolResult });
+
+    if (toolResult?._chartType) charts.push(toolResult);
+
+    // Send slim results back to the model to avoid token/payload blow-up (no large base64 or chart data in context).
+    let resultForModel = toolResult;
+    if (toolResult?._toolType === 'generateImage')
+      resultForModel = { success: true, imageGenerated: true, _note: 'Image displayed to user.' };
+    else if (toolResult?._chartType)
+      resultForModel = { success: true, chartGenerated: true, _chartType: toolResult._chartType, _note: 'Chart displayed to user.' };
+
+    try {
+      console.time('YouTube tools: follow-up model response');
+      response = (
+        await chat.sendMessage([
+          { functionResponse: { name, response: { result: resultForModel } } },
+        ])
+      ).response;
+      console.timeEnd('YouTube tools: follow-up model response');
+    } catch (e) {
+      console.timeEnd('YouTube tools: follow-up model response');
+      throw e;
+    }
   }
 
   return { text: response.text(), charts, toolCalls };

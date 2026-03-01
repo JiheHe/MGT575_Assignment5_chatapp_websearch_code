@@ -12,10 +12,10 @@ const api = async (path, options = {}) => {
 
 // ── Users ────────────────────────────────────────────────────────────────────
 
-export const createUser = async (username, password, email = '') => {
+export const createUser = async (username, password, email = '', firstName = '', lastName = '') => {
   await api('/api/users', {
     method: 'POST',
-    body: JSON.stringify({ username, password, email }),
+    body: JSON.stringify({ username, password, email, firstName, lastName }),
   });
 };
 
@@ -24,7 +24,13 @@ export const findUser = async (username, password) => {
     method: 'POST',
     body: JSON.stringify({ username, password }),
   });
-  return data.ok ? { username: data.username } : null;
+  return data.ok
+    ? {
+        username: data.username,
+        firstName: data.firstName ?? null,
+        lastName: data.lastName ?? null,
+      }
+    : null;
 };
 
 // ── Sessions ─────────────────────────────────────────────────────────────────
@@ -53,13 +59,47 @@ export const updateSessionTitle = async (sessionId, title) => {
 
 // ── Messages ─────────────────────────────────────────────────────────────────
 
-export const saveMessage = async (sessionId, role, content, imageData = null, charts = null, toolCalls = null) => {
+export const saveMessage = async (sessionId, role, content, imageData = null, charts = null, toolCalls = null, attachments = null) => {
+  const body = { session_id: sessionId, role, content, imageData, charts, toolCalls };
+  if (attachments && (attachments.csvName || attachments.jsonName)) {
+    body.csvName = attachments.csvName ?? null;
+    body.jsonName = attachments.jsonName ?? null;
+    body.jsonItemCount = attachments.jsonItemCount ?? null;
+  }
   return api('/api/messages', {
     method: 'POST',
-    body: JSON.stringify({ session_id: sessionId, role, content, imageData, charts, toolCalls }),
+    body: JSON.stringify(body),
   });
 };
 
 export const loadMessages = async (sessionId) => {
   return api(`/api/messages?session_id=${encodeURIComponent(sessionId)}`);
+};
+
+// ── YouTube ───────────────────────────────────────────────────────────────────
+
+export const downloadChannelData = async (channelUrl, maxVideos = 10) => {
+  const data = await api('/api/youtube/channel', {
+    method: 'POST',
+    body: JSON.stringify({ channelUrl, maxVideos }),
+  });
+  if (!data.ok) throw new Error(data.error || 'Download failed');
+  return data;
+};
+
+export const generateImage = async (prompt, anchorImageData = null) => {
+  try {
+    const data = await api('/api/generate-image', {
+      method: 'POST',
+      body: JSON.stringify({ prompt, anchorImageData }),
+    });
+    return data;
+  } catch (err) {
+    let msg = err.message;
+    try {
+      const parsed = JSON.parse(msg);
+      if (parsed && typeof parsed.error === 'string') msg = parsed.error;
+    } catch (_) {}
+    throw new Error(msg);
+  }
 };
